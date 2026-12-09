@@ -1,0 +1,58 @@
+name: Validate reusable pipelines
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    with:
+      allow-no-lockfiles: true
+
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tests -v
+      - run: python3 -m py_compile .github/scripts/image_sbom_scan.py .github/scripts/cleanup_images.py
+      - run: bash -n tests/fixtures/test-image.sh
+
+  docker:
+    needs: [security, unit]
+    uses: ./.github/workflows/docker-build.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+      security-events: write
+      id-token: write
+    with:
+      context: tests/fixtures/image
+      dockerfile: tests/fixtures/image/Dockerfile
+      test-script: tests/fixtures/test-image.sh
+      multiarch: true
+      publish: false
+
+  helm:
+    needs: [security, unit]
+    uses: ./.github/workflows/helm-release.yml
+    permissions:
+      contents: write
+      packages: write
+    with:
+      chart-path: tests/fixtures/chart
+      publish: false

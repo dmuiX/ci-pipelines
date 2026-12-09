@@ -1,0 +1,315 @@
+name: Reusable Docker Build
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        type: string
+        default: .
+      dockerfile:
+        type: string
+        default: Dockerfile
+      hadolint-config:
+        type: string
+        default: ""
+      multiarch:
+        type: boolean
+        default: false
+      build-args:
+        description: Non-secret build arguments (newline separated)
+        type: string
+        default: ""
+      test-script:
+        description: Tracked Bash test script run with TEST_IMAGE and ARCH
+        type: string
+        required: true
+      no-cache:
+        type: boolean
+        default: true
+      publish:
+        description: Allow publishing from trusted default-branch runs only
+        type: boolean
+        default: false
+      extra-tags:
+        description: Optional newline-separated release tags
+        type: string
+        default: ""
+      upload-sarif:
+        type: boolean
+        default: false
+    outputs:
+      image:
+        description: Published GHCR image name
+        value: ${{ jobs.publish.outputs.image }}
+      digest:
+        description: Exact signed and tested image index digest
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions:
+  contents: read
+
+# Serialize publishing and cleanup in each calling repository. Do not cancel
+# a run halfway through promotion. Callers must use a distinct concurrency group.
+concurrency:
+  group: ci-pipelines-container-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  TEST_IMAGE: ci-image:tested
+
+jobs:
+  lint:
+    name: Dockerfile lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+          config: ${{ inputs.hadolint-config }}
+
+  candidate:
+    name: Build candidate
+    needs: lint
+    if: |
+      inputs.publish &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine registry
+        id: meta
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf 'image=%s\ntag=%s:candidate-%s-%s\n' "$image" "$image" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: inputs.multiarch
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push candidate index
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.multiarch && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          build-args: ${{ inputs.build-args }}
+          no-cache: ${{ inputs.no-cache }}
+          pull: true
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  test:
+    name: Test and scan (${{ matrix.arch }})
+    needs: [lint, candidate]
+    if: |
+      !cancelled() &&
+      needs.lint.result == 'success' &&
+      (needs.candidate.result == 'success' || needs.candidate.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.multiarch && '[{"arch":"amd64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]' || '[{"arch":"amd64","runner":"ubuntu-24.04"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: needs.candidate.result == 'skipped'
+      - name: Build local test image
+        if: needs.candidate.result == 'skipped'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: ${{ inputs.build-args }}
+          no-cache: ${{ inputs.no-cache }}
+          pull: true
+          load: true
+          push: false
+          sbom: false
+          provenance: false
+          tags: ${{ env.TEST_IMAGE }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: needs.candidate.result == 'success'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull exact candidate platform
+        if: needs.candidate.result == 'success'
+        env:
+          IMAGE: ${{ needs.candidate.outputs.image }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$IMAGE" = "ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker pull --platform "linux/$ARCH" "$IMAGE@$DIGEST"
+          docker tag "$IMAGE@$DIGEST" "$TEST_IMAGE"
+
+      - name: Run repository-specific tests
+        env:
+          TEST_SCRIPT: ${{ inputs.test-script }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$TEST_IMAGE")" = "linux/$ARCH"
+          script=$(realpath -- "$TEST_SCRIPT")
+          [[ "$script" == "$GITHUB_WORKSPACE/"* && -f "$script" ]]
+          git ls-files --error-unmatch -- "$TEST_SCRIPT" >/dev/null
+          bash -- "$script"
+
+      - name: Generate vulnerability SARIF
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.TEST_IMAGE }}
+          scanners: vuln
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "0"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-sarif-${{ matrix.arch }}
+          path: trivy-results.sarif
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload SARIF to code scanning
+        if: |
+          inputs.upload-sarif &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@24c54180a607b1449ed407dd24f251e4e9147c8d # v4.38.3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image-${{ matrix.arch }}
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.TEST_IMAGE }}
+          scanners: vuln
+          format: cyclonedx
+          output: image-sbom.cdx.json
+          exit-code: "0"
+          skip-setup-trivy: true
+          cache: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-sbom-${{ matrix.arch }}
+          path: image-sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Block fixable HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.TEST_IMAGE }}
+          scanners: vuln
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          skip-setup-trivy: true
+          cache: false
+
+  publish:
+    name: Sign and promote tested digest
+    needs: [candidate, test]
+    if: |
+      needs.candidate.result == 'success' && needs.test.result == 'success' &&
+      inputs.publish &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image: ${{ steps.promote.outputs.image }}
+      digest: ${{ steps.promote.outputs.digest }}
+    env:
+      IMAGE: ${{ needs.candidate.outputs.image }}
+      DIGEST: ${{ needs.candidate.outputs.digest }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: Sign and verify exact digest
+        env:
+          # JSON round-trip keeps compatibility with actionlint 1.7.12, which
+          # predates the GitHub-hosted job.workflow_* context properties.
+          SIGNER: ${{ format('https://github.com/{0}', fromJSON(toJSON(job)).workflow_ref) }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$IMAGE" = "ghcr.io/${GITHUB_REPOSITORY,,}"
+          [[ "$SIGNER" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/\.github/workflows/docker-build\.yml@[a-f0-9]{40}$ ]]
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign verify \
+            --certificate-identity "$SIGNER" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-github-workflow-repository "$GITHUB_REPOSITORY" \
+            --certificate-github-workflow-ref "$GITHUB_REF" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
+            "$IMAGE@$DIGEST" >/dev/null
+      - name: Promote unchanged index
+        id: promote
+        env:
+          EXTRA_TAGS: ${{ inputs.extra-tags }}
+        run: |
+          set -euo pipefail
+          tags=("build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "sha-$GITHUB_SHA")
+          while IFS= read -r tag; do
+            [[ -z "$tag" || "$tag" == latest ]] && continue
+            [[ "$tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+            case "$tag" in candidate-*|build-*|sha-*|sha256-*) exit 1 ;; esac
+            tags+=("$tag")
+          done <<< "$EXTRA_TAGS"
+          # Promote latest last; every tag must point at the tested index.
+          tags+=(latest)
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
+            actual=$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '$1 == "Digest:" && !found { print $2; found=1 }')
+            test "$actual" = "$DIGEST"
+          done
+          printf 'image=%s\ndigest=%s\n' "$IMAGE" "$DIGEST" >> "$GITHUB_OUTPUT"
+          printf 'Published %s@%s\n' "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

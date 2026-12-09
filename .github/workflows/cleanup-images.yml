@@ -1,0 +1,67 @@
+name: Reusable GHCR Image Cleanup
+
+on:
+  workflow_call:
+    inputs:
+      package-name:
+        description: GHCR package name under the caller owner (default caller repository name)
+        type: string
+        default: ""
+      keep:
+        description: Minimum number of recent managed versions to retain
+        type: number
+        default: 3
+      min-age-days:
+        description: Minimum age of a deletable version
+        type: number
+        default: 30
+      keep-digests:
+        description: Newline separated sha256 digests retained for deployed or pinned images
+        type: string
+        default: ""
+      prune-release-builds:
+        description: Also consider versions tagged exclusively with candidate-, build- and sha- tags
+        type: boolean
+        default: false
+      dry-run:
+        description: Preview by default; set false explicitly to delete eligible versions
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-pipelines-container-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Plan or apply conservative retention
+    if: |
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout only the pinned shared cleanup script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Inspect package and apply requested retention
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE_NAME: ${{ inputs.package-name || github.event.repository.name }}
+          KEEP: ${{ inputs.keep }}
+          MIN_AGE_DAYS: ${{ inputs.min-age-days }}
+          KEEP_DIGESTS: ${{ inputs.keep-digests }}
+          PRUNE_RELEASE_BUILDS: ${{ inputs.prune-release-builds }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: python3 .github/scripts/cleanup_images.py
