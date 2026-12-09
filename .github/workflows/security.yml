@@ -1,0 +1,172 @@
+name: Reusable Security Checks
+
+on:
+  workflow_call:
+    inputs:
+      allow-no-lockfiles:
+        description: Allow repositories without package lockfiles in osv-scanner
+        type: boolean
+        default: false
+      upload-sarif:
+        description: Upload SARIF results from osv-scanner to GitHub Code Scanning
+        type: boolean
+        default: false
+      zizmor-advanced-security:
+        description: Upload zizmor SARIF results to GitHub Code Scanning
+        type: boolean
+        default: false
+      enable-actionlint:
+        description: Validate GitHub Actions workflow syntax and expressions via actionlint
+        type: boolean
+        default: true
+      enable-guarddog:
+        description: Run GuardDog supply-chain malware heuristics on Python requirements
+        type: boolean
+        default: false
+      guarddog-requirements-file:
+        description: Path to requirements file for GuardDog
+        type: string
+        default: tests/requirements-ci.txt
+      enable-manifest-image-scan:
+        description: Generate CycloneDX SBOMs for changed container image digests in YAML manifests on PRs
+        type: boolean
+        default: false
+      sbom-pathspecs:
+        description: Space-separated git diff pathspecs scanned for container image digests
+        type: string
+        default: "*.yml *.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    name: Workflow Security (zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run zizmor on GitHub Actions workflows
+        id: zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github/workflows
+          advanced-security: ${{ inputs.zizmor-advanced-security && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+
+      - name: Prepare zizmor SARIF artifact
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SARIF_SRC: ${{ steps.zizmor.outputs.output-file }}
+        run: |
+          if [[ -n "$SARIF_SRC" && -f "$SARIF_SRC" ]]; then
+            cp "$SARIF_SRC" "$RUNNER_TEMP/zizmor.sarif"
+          else
+            shopt -s nullglob
+            bins=("$RUNNER_TEMP"/zizmor-wheel/unpacked/zizmor-*.data/scripts/zizmor)
+            if (( ${#bins[@]} > 0 )); then
+              "${bins[0]}" --format=sarif -- .github/workflows > "$RUNNER_TEMP/zizmor.sarif" || true
+            fi
+          fi
+
+      - name: Upload zizmor SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zizmor-sarif
+          path: ${{ runner.temp }}/zizmor.sarif
+          if-no-files-found: ignore
+          retention-days: 7
+
+  actionlint:
+    name: Workflow Lint (actionlint)
+    if: ${{ inputs.enable-actionlint == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run actionlint on GitHub Actions workflows
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        with:
+          version: "1.7.12"
+
+  osv-scanner:
+    name: OSV & Malicious Packages (osv-scanner)
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+    with:
+      runs-on: ubuntu-24.04
+      scan-args: |-
+        -r
+        --allow-no-lockfiles=${{ inputs.allow-no-lockfiles == true }}
+        .
+      upload-sarif: ${{ inputs.upload-sarif && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+      fail-on-vuln: true
+
+  guarddog:
+    name: Supply-Chain Malware Heuristics (GuardDog)
+    if: ${{ inputs.enable-guarddog == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Scan CI Python dependencies with GuardDog
+        env:
+          REQ_FILE: ${{ inputs.guarddog-requirements-file || 'tests/requirements-ci.txt' }}
+        run: uvx --python 3.12 --from guarddog==3.2.0 guarddog pypi verify -- "$REQ_FILE"
+
+  manifest-image-scan:
+    name: Manifest Image SBOM Scan (Trivy + OSV)
+    if: ${{ github.event_name == 'pull_request' && inputs.enable-manifest-image-scan == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout shared SBOM script at the workflow's exact revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # GitHub.com job.workflow_* identify the reusable workflow, not its caller.
+          # JSON round-trip supports actionlint 1.7.12.
+          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          sparse-checkout: .github/scripts
+          path: .shared-security-scripts
+          persist-credentials: false
+
+      - name: Generate CycloneDX SBOM and scan changed container images
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SBOM_PATHSPECS: ${{ inputs.sbom-pathspecs || '*.yml *.yaml' }}
+          TRIVY_IMAGE: ghcr.io/aquasecurity/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          OSV_IMAGE: ghcr.io/google/osv-scanner@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
+          SCRIPT_PATH: .shared-security-scripts/.github/scripts/image_sbom_scan.py
+        run: python3 "$SCRIPT_PATH"

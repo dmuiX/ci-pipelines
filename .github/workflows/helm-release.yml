@@ -1,0 +1,198 @@
+name: Reusable Helm Release
+
+on:
+  workflow_call:
+    inputs:
+      chart-path:
+        description: Path to one tracked Helm chart
+        type: string
+        required: true
+      helm-version:
+        type: string
+        default: v4.3.3
+      chart-version:
+        description: Optional version override for packaging (OCI only)
+        type: string
+        default: ""
+      app-version:
+        description: Optional appVersion override for packaging (OCI only)
+        type: string
+        default: ""
+      test-script:
+        description: Optional tracked Bash script for extra Helm template tests
+        type: string
+        default: ""
+      publish:
+        description: Opt into publication from the default branch only
+        type: boolean
+        default: false
+      target:
+        description: oci or pages
+        type: string
+        default: oci
+      oci-path:
+        description: GHCR namespace below the calling repository owner
+        type: string
+        default: charts
+      pages-branch:
+        type: string
+        default: gh-pages
+    outputs:
+      chart:
+        description: Packaged chart name
+        value: ${{ jobs.validate.outputs.chart }}
+      version:
+        description: Packaged chart version
+        value: ${{ jobs.validate.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Lint, render and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      chart: ${{ steps.package.outputs.chart }}
+      version: ${{ steps.package.outputs.version }}
+      artifact: ${{ steps.package.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+          checksum-policy: required
+          latest-fallback: false
+      - name: Validate chart and render templates
+        env:
+          CHART_PATH: ${{ inputs.chart-path }}
+          TEST_SCRIPT: ${{ inputs.test-script }}
+          TARGET: ${{ inputs.target }}
+          CHART_VERSION: ${{ inputs.chart-version }}
+          APP_VERSION: ${{ inputs.app-version }}
+        run: |
+          set -euo pipefail
+          chart=$(realpath -- "$CHART_PATH")
+          [[ "$chart" == "$GITHUB_WORKSPACE/"* && -f "$chart/Chart.yaml" ]]
+          case "$TARGET" in oci|pages) ;; *) exit 1 ;; esac
+          if [[ "$TARGET" == pages && (-n "$CHART_VERSION" || -n "$APP_VERSION") ]]; then
+            echo "::error::Pages releases require versions in Chart.yaml"
+            exit 1
+          fi
+          helm lint "$chart" --strict
+          helm template ci-test "$chart" >/dev/null
+          if [[ -n "$TEST_SCRIPT" ]]; then
+            script=$(realpath -- "$TEST_SCRIPT")
+            [[ "$script" == "$GITHUB_WORKSPACE/"* && -f "$script" ]]
+            git ls-files --error-unmatch -- "$TEST_SCRIPT" >/dev/null
+            bash -- "$script"
+          fi
+      - name: Package exact chart artifact
+        id: package
+        env:
+          CHART_PATH: ${{ inputs.chart-path }}
+          CHART_VERSION: ${{ inputs.chart-version }}
+          APP_VERSION: ${{ inputs.app-version }}
+        run: |
+          set -euo pipefail
+          chart=$(realpath -- "$CHART_PATH")
+          dir="$RUNNER_TEMP/chart-package"
+          mkdir -p "$dir"
+          args=()
+          [[ -z "$CHART_VERSION" ]] || args+=(--version "$CHART_VERSION")
+          [[ -z "$APP_VERSION" ]] || args+=(--app-version "$APP_VERSION")
+          helm package "$chart" --destination "$dir" "${args[@]}"
+          shopt -s nullglob
+          packages=("$dir/"*.tgz)
+          [[ "${#packages[@]}" == 1 ]]
+          # Inspect the package rather than guessing its name from the path.
+          metadata=$(helm show chart "${packages[0]}")
+          name=$(awk '/^name: /{print $2; exit}' <<< "$metadata")
+          version=$(awk '/^version: /{print $2; exit}' <<< "$metadata")
+          name=${name//\"/}
+          version=${version//\"/}
+          name=${name//\'/}
+          version=${version//\'/}
+          [[ "$name" =~ ^[a-z0-9][a-z0-9-]*$ && "$version" =~ ^[0-9][A-Za-z0-9.+-]*$ ]]
+          helm lint "${packages[0]}" --strict
+          helm template ci-test "${packages[0]}" >/dev/null
+          printf 'chart=%s\nversion=%s\nartifact=helm-%s-%s\n' "$name" "$version" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.artifact }}
+          path: ${{ runner.temp }}/chart-package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  oci:
+    name: Publish tested chart to GHCR
+    needs: validate
+    if: |
+      inputs.publish && inputs.target == 'oci' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+          checksum-policy: required
+          latest-fallback: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.validate.outputs.artifact }}
+          path: ${{ runner.temp }}/chart-package
+      - name: Push packaged chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          OCI_PATH: ${{ inputs.oci-path }}
+        run: |
+          set -euo pipefail
+          [[ "$OCI_PATH" =~ ^[a-z0-9][a-z0-9._/-]*$ && "$OCI_PATH" != *..* && "$OCI_PATH" != */ ]]
+          shopt -s nullglob
+          packages=("$RUNNER_TEMP/chart-package/"*.tgz)
+          [[ "${#packages[@]}" == 1 ]]
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GH_ACTOR" --password-stdin
+          helm push "${packages[0]}" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$OCI_PATH"
+
+  pages:
+    name: Publish tested chart to GitHub Pages
+    needs: validate
+    if: |
+      inputs.publish && inputs.target == 'pages' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.validate.outputs.artifact }}
+          path: .cr-release-packages
+      - name: Configure Git identity
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+      - name: Release packaged chart
+        uses: helm/chart-releaser-action@92c6b97fa9f664492a2592e0d1d80bc6bf378957 # v1.9.0
+        with:
+          skip_packaging: "true"
+          skip_existing: "true"
+          mark_as_latest: "false"
+          pages_branch: ${{ inputs.pages-branch }}
+        env:
+          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
